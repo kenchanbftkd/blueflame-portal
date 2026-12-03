@@ -52,9 +52,10 @@ PERMISSIONS = [
     # GRADING
     ("Grading", "grading.view_grading", "View Grading Records"),
     ("Grading", "grading.schedule_exam", "Schedule Examinations"),
+    ("Grading", "grading.appoint_examiner", "Appoint Grading Examiners"),
     ("Grading", "grading.record_result", "Record Examination Results"),
     ("Grading", "grading.approve_promotion", "Approve Belt Promotions"),
-
+  
     # CERTIFICATES
     ("Certificates", "certificates.view_certificate", "View Certificates"),
     ("Certificates", "certificates.issue_certificate", "Issue Certificates"),

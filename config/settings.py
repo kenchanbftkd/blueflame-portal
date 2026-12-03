@@ -50,6 +50,7 @@ INSTALLED_APPS = [
     'curriculum',
     'progression',
     'attendance',
+    'grading',
 ]
 
 MIDDLEWARE = [

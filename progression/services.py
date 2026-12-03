@@ -3,8 +3,9 @@ from progression.models import (
     StudentCurriculumProgress,
     SkillObservation,
     StudentRevisionAssignment,
+    StudentRevisionCarryover,
 )
-from ranks.models import StudentRankHistory
+from ranks.models import Rank, StudentRankHistory
 from curriculum.models import RankCurriculum
 from django.db import transaction
 from django.utils import timezone
@@ -307,3 +308,189 @@ def record_skill_observation(
         raise ValueError("Invalid observation result.")
 
     return observation, progress, revision
+
+@transaction.atomic
+def authorize_revision_carryover(
+    revision,
+    authorized_by,
+    reason
+):
+    # 1. Confirm the authorising user is authenticated.
+    if not authorized_by.is_authenticated:
+        raise PermissionDenied(
+            "You must be logged in to authorize revision carryover."
+        )
+
+    # 2. Check administrator authority.
+    is_administrator = (
+        authorized_by.is_superuser
+        or UserRoleAssignment.objects.filter(
+            user=authorized_by,
+            role__name="Administrator",
+            is_active=True
+        ).exists()
+    )
+
+    if not is_administrator:
+        raise PermissionDenied(
+            "Only an Administrator can authorize revision carryover."
+        )
+
+    # 3. Require an explanation.
+    if not reason or not reason.strip():
+        raise ValueError(
+            "A reason is required to authorize revision carryover."
+        )
+
+    # 4. Lock and retrieve the revision.
+    revision = StudentRevisionAssignment.objects.select_for_update().select_related(
+        "student",
+        "requirement",
+        "requirement__rank"
+    ).get(pk=revision.pk)
+
+    if revision.status not in ["assigned", "in_progress"]:
+        raise ValueError(
+            "Only outstanding revisions can be carried over."
+        )
+
+    # 5. Retrieve the student's current rank.
+    current_rank_record = StudentRankHistory.objects.filter(
+        student=revision.student,
+        is_current=True
+    ).select_for_update().select_related("rank").first()
+
+    if not current_rank_record:
+        raise ValueError(
+            "This student does not have a current rank."
+        )
+
+    current_rank = current_rank_record.rank
+
+    # 6. Ensure the revision is not from a future rank.
+    if revision.requirement.rank.level > current_rank.level:
+        raise ValueError(
+            "This revision cannot be carried over because "
+            "it belongs to a higher rank than the student's current rank."
+        )
+
+    # 7. Find the immediate next active rank.
+    next_rank = Rank.objects.filter(
+        is_active=True,
+        level__gt=current_rank.level
+    ).order_by("level").first()
+
+    if not next_rank:
+        raise ValueError(
+            "There is no higher active rank available."
+        )
+
+    # Prevent duplicate carryovers to the same rank.
+    if StudentRevisionCarryover.objects.filter(
+        revision=revision,
+        to_rank=next_rank
+    ).exists():
+        raise ValueError(
+            "This revision has already been carried over to this rank."
+        )
+
+    # 8. Create the carryover record.
+    carryover = StudentRevisionCarryover.objects.create(
+        student=revision.student,
+        revision=revision,
+        from_rank=current_rank,
+        to_rank=next_rank,
+        authorised_by=authorized_by,
+        reason=reason.strip()
+    )
+
+    return carryover
+
+def check_grading_eligibility(student):
+    """
+    Check whether a student has satisfied the requirements
+    for formal grading.
+    """
+
+    # 1. Find the student's current rank.
+    current_rank_record = StudentRankHistory.objects.filter(
+        student=student,
+        is_current=True
+    ).select_related("rank").first()
+
+    if not current_rank_record:
+        return {
+            "eligible": False,
+            "current_rank": None,
+            "missing_core_requirements": [],
+            "outstanding_revisions": [],
+            "blocking_reasons": [
+                "The student has no assigned current rank."
+            ]
+        }
+
+    current_rank = current_rank_record.rank
+
+    # 2. Retrieve mandatory core requirements for that rank.
+    requirements = RankCurriculum.objects.filter(
+        rank=current_rank,
+        requirement_type="core",
+        is_mandatory=True,
+        is_active=True
+    ).order_by("display_order", "id")
+
+    # 3. Retrieve the student's progress records.
+    progress_records = {
+        progress.requirement_id: progress
+        for progress in StudentCurriculumProgress.objects.filter(
+            student=student,
+            requirement__in=requirements
+        )
+    }
+
+    # 4. Identify requirements not yet confirmed competent.
+    missing_requirements = []
+
+    for requirement in requirements:
+        progress = progress_records.get(requirement.id)
+
+        if (
+            not progress
+            or progress.status != "competent"
+            or not progress.competent_observation_id
+        ):
+            missing_requirements.append(requirement)
+
+    # 5. Find all outstanding revisions, including older ranks.
+    outstanding_revisions = list(
+        StudentRevisionAssignment.objects.filter(
+            student=student,
+            status__in=["assigned", "in_progress"]
+        ).select_related(
+            "requirement",
+            "requirement__rank"
+        ).order_by("assigned_at")
+    )
+
+    # 6. Explain what is preventing grading.
+    blocking_reasons = []
+
+    if not requirements.exists():
+        blocking_reasons.append(
+            "No active mandatory core curriculum is configured for this rank."
+        )
+
+    if missing_requirements:
+        blocking_reasons.append(
+            "Some mandatory core requirements have not been confirmed competent."
+        )
+
+
+    # 7. Return the eligibility result.
+    return {
+        "eligible": not blocking_reasons,
+        "current_rank": current_rank,
+        "missing_core_requirements": missing_requirements,
+        "outstanding_revisions": outstanding_revisions,
+        "blocking_reasons": blocking_reasons
+    }
